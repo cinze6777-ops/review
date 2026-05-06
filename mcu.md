@@ -392,6 +392,190 @@ STM32F103 连接 OLED 的 SPI 方式主要有两种：
 
 考试写法：OLED12864 显示屏共有 64 行，每行 128 个点，整个屏幕共有 `128 * 64 = 8192` 个像素。按页寻址方式通常分为 8 页，每页 8 行。
 
+## STM32 代码题实验速通
+
+### 外部中断按键实验
+
+这个实验本质上是：把某个按键 GPIO 接到 EXTI 外部中断线。按键电平变化时，CPU 不用一直轮询按键，而是由 EXTI 触发中断，在中断服务函数里处理按键事件。
+
+要记住的核心关系：
+
+- 每个 GPIO 都可以作为外部中断输入。
+- `GPIOx.0` 对应 `EXTI0`，`GPIOx.1` 对应 `EXTI1`，一直到 `GPIOx.15` 对应 `EXTI15`。
+- 同一编号的不同端口不能同时映射到同一条 EXTI 线，例如 `PA0` 和 `PB0` 都对应 `EXTI0`。
+- `EXTI0` 到 `EXTI4` 各有一个独立中断函数。
+- `EXTI5` 到 `EXTI9` 共用 `EXTI9_5_IRQHandler`。
+- `EXTI10` 到 `EXTI15` 共用 `EXTI15_10_IRQHandler`。
+
+外部中断服务函数常考名称：
+
+```text
+EXTI0_IRQHandler
+EXTI1_IRQHandler
+EXTI2_IRQHandler
+EXTI3_IRQHandler
+EXTI4_IRQHandler
+EXTI9_5_IRQHandler
+EXTI15_10_IRQHandler
+```
+
+代码题最重要的配置顺序：
+
+1. 开启 GPIO 时钟和 AFIO 复用时钟。
+2. 配置按键 GPIO 为输入模式。
+3. 用 `GPIO_EXTILineConfig()` 建立 GPIO 和 EXTI 线的映射。
+4. 用 `EXTI_Init()` 配置中断线、触发方式和使能。
+5. 用 `NVIC_Init()` 配置中断优先级并使能中断通道。
+6. 编写对应的 `EXTIx_IRQHandler()`。
+7. 在中断服务函数里判断并清除中断挂起位。
+
+常用库函数只背这几个：
+
+```c
+GPIO_EXTILineConfig(GPIO_PortSourceGPIOE, GPIO_PinSource2);
+EXTI_Init(&EXTI_InitStructure);
+EXTI_GetITStatus(EXTI_Line2);
+EXTI_ClearITPendingBit(EXTI_Line2);
+NVIC_Init(&NVIC_InitStructure);
+```
+
+外部中断按键代码模板，以 `PE2` 下降沿触发 `EXTI2` 为例：
+
+```c
+void KEY_EXTI_Init(void)
+{
+    GPIO_InitTypeDef GPIO_InitStructure;
+    EXTI_InitTypeDef EXTI_InitStructure;
+    NVIC_InitTypeDef NVIC_InitStructure;
+
+    RCC_APB2PeriphClockCmd(RCC_APB2Periph_GPIOE | RCC_APB2Periph_AFIO, ENABLE);
+
+    GPIO_InitStructure.GPIO_Pin = GPIO_Pin_2;
+    GPIO_InitStructure.GPIO_Mode = GPIO_Mode_IPU;
+    GPIO_Init(GPIOE, &GPIO_InitStructure);
+
+    GPIO_EXTILineConfig(GPIO_PortSourceGPIOE, GPIO_PinSource2);
+
+    EXTI_InitStructure.EXTI_Line = EXTI_Line2;
+    EXTI_InitStructure.EXTI_Mode = EXTI_Mode_Interrupt;
+    EXTI_InitStructure.EXTI_Trigger = EXTI_Trigger_Falling;
+    EXTI_InitStructure.EXTI_LineCmd = ENABLE;
+    EXTI_Init(&EXTI_InitStructure);
+
+    NVIC_InitStructure.NVIC_IRQChannel = EXTI2_IRQn;
+    NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 2;
+    NVIC_InitStructure.NVIC_IRQChannelSubPriority = 2;
+    NVIC_InitStructure.NVIC_IRQChannelCmd = ENABLE;
+    NVIC_Init(&NVIC_InitStructure);
+}
+
+void EXTI2_IRQHandler(void)
+{
+    if (EXTI_GetITStatus(EXTI_Line2) != RESET)
+    {
+        LED1 = !LED1;
+        EXTI_ClearITPendingBit(EXTI_Line2);
+    }
+}
+```
+
+考试记忆法：外部中断就是“GPIO 输入 + AFIO 映射 + EXTI 触发 + NVIC 放行 + IRQHandler 清标志”。
+
+### 定时器中断 LED 闪烁实验
+
+这个实验本质上是：让定时器按固定周期溢出，每溢出一次产生一次更新中断，在中断服务函数里翻转 LED。这样 LED 闪烁不依赖主循环延时。
+
+定时器中断代码题最常用的是内部时钟。默认 `SystemInit()` 配置下：
+
+- `SYSCLK = 72 MHz`。
+- `APB1 = 36 MHz`。
+- APB1 分频系数不是 1，所以挂在 APB1 上的通用定时器时钟通常是 `72 MHz`。
+
+最重要公式：
+
+```text
+Tout = (ARR + 1) * (PSC + 1) / Tclk
+```
+
+如果要每 `500 ms` 中断一次，定时器时钟按 `72 MHz` 算：
+
+```text
+PSC = 7199
+ARR = 4999
+Tout = (4999 + 1) * (7199 + 1) / 72000000 = 0.5 s
+```
+
+代码题最重要的配置顺序：
+
+1. 开启定时器时钟。
+2. 用 `TIM_TimeBaseInit()` 配置 `PSC`、`ARR`、计数方式。
+3. 用 `TIM_ITConfig()` 开启更新中断。
+4. 用 `NVIC_Init()` 配置并使能定时器中断通道。
+5. 用 `TIM_Cmd()` 使能定时器。
+6. 编写 `TIMx_IRQHandler()`。
+7. 在中断服务函数里判断并清除中断挂起位。
+
+常用库函数只背这几个：
+
+```c
+TIM_TimeBaseInit(TIM3, &TIM_TimeBaseStructure);
+TIM_ITConfig(TIM3, TIM_IT_Update, ENABLE);
+TIM_Cmd(TIM3, ENABLE);
+TIM_GetITStatus(TIM3, TIM_IT_Update);
+TIM_ClearITPendingBit(TIM3, TIM_IT_Update);
+NVIC_Init(&NVIC_InitStructure);
+```
+
+定时器中断代码模板，以 `TIM3` 每 `500 ms` 翻转一次 `LED1` 为例：
+
+```c
+void TIM3_Int_Init(void)
+{
+    TIM_TimeBaseInitTypeDef TIM_TimeBaseStructure;
+    NVIC_InitTypeDef NVIC_InitStructure;
+
+    RCC_APB1PeriphClockCmd(RCC_APB1Periph_TIM3, ENABLE);
+
+    TIM_TimeBaseStructure.TIM_Period = 4999;
+    TIM_TimeBaseStructure.TIM_Prescaler = 7199;
+    TIM_TimeBaseStructure.TIM_ClockDivision = TIM_CKD_DIV1;
+    TIM_TimeBaseStructure.TIM_CounterMode = TIM_CounterMode_Up;
+    TIM_TimeBaseInit(TIM3, &TIM_TimeBaseStructure);
+
+    TIM_ITConfig(TIM3, TIM_IT_Update, ENABLE);
+
+    NVIC_InitStructure.NVIC_IRQChannel = TIM3_IRQn;
+    NVIC_InitStructure.NVIC_IRQChannelPreemptionPriority = 1;
+    NVIC_InitStructure.NVIC_IRQChannelSubPriority = 1;
+    NVIC_InitStructure.NVIC_IRQChannelCmd = ENABLE;
+    NVIC_Init(&NVIC_InitStructure);
+
+    TIM_Cmd(TIM3, ENABLE);
+}
+
+void TIM3_IRQHandler(void)
+{
+    if (TIM_GetITStatus(TIM3, TIM_IT_Update) != RESET)
+    {
+        LED1 = !LED1;
+        TIM_ClearITPendingBit(TIM3, TIM_IT_Update);
+    }
+}
+```
+
+考试记忆法：定时器中断就是“开时钟 + 配 PSC/ARR + 开更新中断 + NVIC + 启动定时器 + IRQHandler 清标志”。
+
+### 代码题容易扣分的点
+
+- 忘记开启 `RCC_APB2Periph_AFIO`，导致 GPIO 和 EXTI 线没有正确映射。
+- EXTI 线和 GPIO 引脚编号不一致，例如 `PE2` 应配 `EXTI_Line2`。
+- 中断函数名写错，CPU 就找不到正确服务函数。
+- 共用中断函数里忘记判断具体中断线，例如 `EXTI9_5_IRQHandler` 里要判断是哪一条线触发。
+- 中断服务函数里忘记清除挂起位，导致反复进入中断。
+- 定时器忘记 `TIM_ITConfig()`，只启动计数器但不会进中断。
+- 定时器忘记 `TIM_Cmd()`，配置完成但计数器没有运行。
+- `PSC` 和 `ARR` 计算时忘记都要加 1。
+
 ## 练习任务
 
 ### 练习 1：判断一个设备是否可能使用 MCU
